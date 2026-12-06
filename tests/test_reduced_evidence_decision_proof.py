@@ -2,6 +2,7 @@
 
 from dataclasses import asdict
 from datetime import date, datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
@@ -19,7 +20,7 @@ from trading_system.redline.execution import (
 
 
 @pytest.mark.parametrize("action", ["WAIT", "AVOID"])
-def test_v4_reduced_evidence_replays_with_a_numerically_approved_pick(monkeypatch, action):
+def test_v4_reduced_evidence_replays_with_a_numerically_approved_pick(tmp_path, monkeypatch, action):
     stage = "decision.debate"
     symbol = "NVDA"
     security = "us:NVDA"
@@ -86,7 +87,12 @@ def test_v4_reduced_evidence_replays_with_a_numerically_approved_pick(monkeypatc
                         "pick_rationale": context["pick_rationale"]},
         stage: decision,
     })
+    source = tmp_path / "source/trading_system"
+    source.mkdir(parents=True)
+    from trading_system import recommendation_scope
+    (source / "recommendation_scope.py").write_bytes(Path(recommendation_scope.__file__).read_bytes())
     replay = SimpleNamespace(
+        run=tmp_path,
         inputs={stage: bound, "layer4.risk": {"trade_date": context["trade_date"]}},
         value=outputs.__getitem__, assessment=assessment, cutoff=execution.admitted_at,
         policy={"execution": asdict(execution.policy), "research_work": {}},
