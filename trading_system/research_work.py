@@ -6,6 +6,8 @@ client request cannot upgrade a saved five-stage execution to this contract.
 from __future__ import annotations
 
 from copy import deepcopy
+from hashlib import sha256
+from pathlib import Path
 
 RESEARCH_WORK_CONTRACT = "tiger.research-work/v1"
 WORK_CLEAN_CONTRACT = "tiger.document-semantics/v1"
@@ -45,6 +47,7 @@ _POLICY = {
     "resume_identity": "same_run_source_input_account_deadline",
 }
 
+_BEFORE_SERIAL_ANALYSIS = {**_POLICY, "analysis_workers": 3}
 _PREVIOUS_POLICY = {**_POLICY, "parser_workers": 2, "document_workers": 4,
                     "analysis_workers": 3}
 _LEGACY_POLICY = {key: value for key, value in _PREVIOUS_POLICY.items()
@@ -61,7 +64,16 @@ _V4_RELIABILITY = {
     "output_exhaustion_code": "MODEL_OUTPUT_EXHAUSTED",
     "market_batch_deadline_seconds": 180,
 }
-_ACCEPTED_POLICIES = (_POLICY, _PREVIOUS_POLICY, _LEGACY_POLICY, _V4_RELIABILITY)
+# SHA-256 of each archived trading_system/research_work.py source, bound to the
+# exact policy that version emitted. A source only emits v4 when admitted under
+# the current tech-intelligence profile.
+_FROZEN_POLICIES = {
+    "7e35c0b49dabccc82130cf73c583bb7d9efbda35e5ce19699bc3190bb803b12d": {"default": _LEGACY_POLICY},
+    "7ba1004f1de9b6487c6dd385cddbecddad772b1e74b17af740d8c4e3ee4cde92": {"default": _PREVIOUS_POLICY},
+    "38ec2157833540dadf493689c5356573c2894dc2b8b98624f9fc91722caa877c": {"default": _BEFORE_SERIAL_ANALYSIS},
+    "0cfd241dd3cd9d68d8131af522a039b1f9b8788b4df085ff28cd8e2f2c406668": {"default": _POLICY},
+    "32631d791d7631e63bef29138b307b75c1cbbcfbc5a5171cd23aca6bea62fcd6": {"default": _POLICY, "v4": _V4_RELIABILITY},
+}
 
 
 def research_work_policy(*, legacy: bool = False, reliability: bool = False) -> dict:
@@ -71,8 +83,24 @@ def research_work_policy(*, legacy: bool = False, reliability: bool = False) -> 
                     _V4_RELIABILITY if reliability else _POLICY)
 
 
+def frozen_research_work_policy(source_hash: str, *, reliability: bool = False) -> dict:
+    historical = _FROZEN_POLICIES.get(source_hash)
+    if historical is None:
+        if source_hash == sha256(Path(__file__).read_bytes()).hexdigest():
+            return research_work_policy(reliability=reliability)
+        raise ValueError("UNKNOWN_RESEARCH_WORK_SOURCE")
+    if reliability:
+        policy = historical.get("v4")
+        if policy is None:
+            raise ValueError("UNKNOWN_RESEARCH_WORK_SOURCE")
+        return deepcopy(policy)
+    return deepcopy(historical["default"])
+
+
 def validate_research_work_policy(value) -> dict:
-    if value not in _ACCEPTED_POLICIES:
+    accepted = tuple(policy for entry in _FROZEN_POLICIES.values()
+                     for policy in entry.values())
+    if value not in accepted:
         raise ValueError("RESEARCH_WORK_POLICY_MISMATCH")
     return deepcopy(value)
 
