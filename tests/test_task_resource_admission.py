@@ -77,6 +77,43 @@ def test_handler_exception_releases_full_weight_for_next_unit(tmp_path):
         coordinator.close()
 
 
+def test_balance_failure_fences_new_claims_even_during_resource_planning(tmp_path, monkeypatch):
+    from trading_system.redline.model_diagnostics import RequiredModelUnavailable
+
+    store = create(tmp_path, [unit("a"), unit("b")])
+    second_planning, failure_committed = Event(), Event()
+    fail = store.fail
+
+    def record_failure(lease, code, **options):
+        result = fail(lease, code, **options)
+        if lease.unit_id == "a":
+            failure_committed.set()
+        return result
+
+    def cost(spec):
+        if spec.unit_id == "b":
+            second_planning.set()
+            assert failure_committed.wait(3)
+        return {"tokens": 1}
+
+    def handler(context):
+        assert context.lease.unit_id == "a"
+        assert second_planning.wait(3)
+        raise RequiredModelUnavailable("HTTP_ERROR", http_status=402)
+
+    monkeypatch.setattr(store, "fail", record_failure)
+    coordinator = Coordinator(store, max_workers=2, unit_ids=["a", "b"],
+                              resource_capacity={"tokens": 2}, resource_cost=cost)
+    try:
+        result = coordinator.run({"extract": handler}, validators={"extract": valid}, timeout=5)
+    finally:
+        coordinator.close()
+    assert result["scope_state"] == "failed"
+    assert store.unit("a")["error_code"] == "MODEL_BALANCE_INSUFFICIENT"
+    assert store.unit("b")["state"] == "ready" and store.unit("b")["epoch"] == 0
+    assert result["resources"]["used"] == {"tokens": 0}
+
+
 def test_handler_validation_keeps_only_whitelisted_error_code(tmp_path):
     store = create(tmp_path, [unit("invalid"), unit("opaque")])
     coordinator = Coordinator(store, max_workers=1)

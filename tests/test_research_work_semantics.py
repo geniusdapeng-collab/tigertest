@@ -209,6 +209,65 @@ def test_structural_segment_plan_covers_every_original_character_without_truncat
     assert caught.value.code == "SEGMENT_LIMIT_EXCEEDED"
 
 
+def test_historical_structural_plan_preserves_bisection_with_nonmonotonic_token_cost():
+    from trading_system.llm.work_required import plan_document_segments
+
+    class Planner:
+        def plan_chat(self, **arguments):
+            source = arguments["public_payload"]["source"]
+            # Mimic the tokenizer changing merges at successive structural
+            # boundaries. Excluding leading whitespace candidates changes
+            # the probes and chooses an earlier end than the saved plan.
+            costs = {6: 58, 8: 60, 10: 61, 12: 60, 13: 66}
+            length = len(source["content"])
+            return {}, costs[length] if source["content"].startswith("\n \n ") else length, 1
+
+    text = "\n \n A\nB\nC\nD\nE"
+    policy = {"segment_input_token_limit": 60, "segment_max_count": 64,
+              "segment_context_characters": 0}
+    manifest, segments = plan_document_segments(Planner(), raw(content=text), ["XLK"], {}, policy)
+    assert [row["end"] for row in manifest["segments"]] == [12, 13]
+    assert "".join(segment.content for segment in segments) == text
+
+
+@pytest.mark.parametrize("text", ["龙🧪" * 53, "A" * 51 + " " * 71 + "B",
+                                     "policy " * 29 + "End" + " " * 33])
+def test_oversized_nonstructural_text_preserves_every_utf8_character(text):
+    from trading_system.llm.work_required import plan_document_segments
+
+    class BytePlanner:
+        def plan_chat(self, **arguments):
+            return {}, len(arguments["public_payload"]["source"]["content"].encode()), 1
+
+    policy = {"segment_input_token_limit": 52, "segment_max_count": 12,
+              "segment_context_characters": 0}
+    manifest, segments = plan_document_segments(BytePlanner(), raw(content=text), ["XLK"], {}, policy)
+    assert manifest["complete"] is True
+    assert "".join(segment.content for segment in segments) == text
+    assert all(segment.content.strip() and len(segment.content.encode()) <= 52 for segment in segments)
+
+
+def test_merge_bounds_use_the_admitted_segment_count():
+    from trading_system.llm.work_required import merged_annotation_limits
+
+    limits = merged_annotation_limits(2, {"segment_max_count": 2})
+    assert limits["evidence_spans"] == 256
+    with pytest.raises(ValueError) as error:
+        merged_annotation_limits(2, {"segment_max_count": 1})
+    assert error.value.code == "SEGMENTS_INVALID"
+
+
+def test_duplicate_span_identity_has_a_document_local_failure_code():
+    from trading_system.llm.work_required import semantic_failure_code
+    from trading_system.llm.work_semantics import normalize_annotation
+
+    native = annotation()
+    native["evidence_spans"].append(dict(native["evidence_spans"][0], quote="Example"))
+    with pytest.raises(ValueError) as error:
+        normalize_annotation(raw(), native, ["XLK"])
+    assert semantic_failure_code(error.value) == "WORK_SPAN_BINDING_INVALID"
+
+
 def test_frozen_source_index_keeps_every_version_without_invented_publication():
     from trading_system.research_snapshot import research_source_index
     from dataclasses import replace
