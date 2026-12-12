@@ -554,6 +554,60 @@ def test_v4_document_schema_failures_are_local_and_do_not_consume_global_reanswe
         assert failure["error_code"] == "WORK_OUTPUT_SCHEMA_MISMATCH"
 
 
+@pytest.mark.parametrize("at_ceiling", [False, True])
+def test_v4_known_truncation_preserves_document_gap_and_native_usage(observed, monkeypatch, at_ceiling):
+    monkeypatch.setenv("TIGER_SEC_CONTACT", "operator@example.com")
+    monkeypatch.setenv("TIGER_INTEL_SEC_USER_AGENT", "TigerTest research operator@example.com")
+    admission, policy, acquisition, client = prepare_proof_context(
+        observed, profile=CURRENT_TECH_INTELLIGENCE_PROFILE, readiness=research_readiness(),
+    )
+    normal, charged = synthetic_transport(monkeypatch), []
+    normal_post = requests.post
+
+    def post(url, **kwargs):
+        wire = json.loads(kwargs["data"])
+        prompt = wire["messages"][-1]["content"].split("\nJSON schema:\n", 1)[0]
+        payload = json.loads(prompt.split("\n", 1)[1])
+        if payload["source"]["id"] != "truncated-source":
+            return normal_post(url, **kwargs)
+        reply = native("{unfinished", "truncated-v4")
+        reply["choices"][0]["finish_reason"] = "length"
+        if at_ceiling:
+            reply["usage"].update(completion_tokens=wire["max_tokens"],
+                                  total_tokens=wire["max_tokens"] + reply["usage"]["prompt_tokens"])
+        charged.append(reply["usage"]["total_tokens"])
+        response = Response(reply)
+        response.url, response.history = url, []
+        return response
+
+    monkeypatch.setattr(requests, "post", post)
+    originals = [raw("truncated-source"), raw("complete-source")]
+    with observed.step("clean.llm_semantic", {"TEST_FIXTURE": "v4 known truncation"}) as scope:
+        documents = clean_round(client, originals, acquisition=acquisition)
+        scope.output({"documents": [document.raw.doc_id for document in documents]})
+        joins = deepcopy(scope.io_calls)
+    replay = FixtureReplay(observed, admission, policy)
+    monkeypatch.setattr(requests, "post", lambda *_a, **_kw: pytest.fail("Proof opened a connection"))
+    assert [doc.raw.doc_id for doc in documents] == ["complete-source"]
+    fixture = SimpleNamespace(policy=policy, acquisition=acquisition)
+    verifier = ResearchWorkProof(replay)
+    index = 0
+    for original in originals:
+        result, consumed = verifier.verify_document(original, joins[index:],
+            validation_context=validation_context(fixture), return_count=True)
+        assert (result is None) is (original.doc_id == "truncated-source")
+        index += consumed
+    proof = verifier.assert_complete()
+    store = verifier.store
+    failed = next(row for row in store.status()["units"]
+                  if row["spec"]["kind"] == "document.extract"
+                  and row["spec"]["document_ids"] == ["truncated-source"])
+    assert store.read_result(failed["unit_id"])["value"]["output"]["error_code"] == "WORK_OUTPUT_JSON_INVALID"
+    assert index == len(joins) == 3
+    assert len(normal) == 2 and len(charged) == 1 and store.quarantines() == []
+    assert proof["known_usage"]["total_tokens"] == charged[0] + 100
+
+
 def test_v4_unknown_model_attempt_is_quarantined_and_can_only_produce_unverifiable_document(
         model_unknown_v4):
     fixture = model_unknown_v4
@@ -873,6 +927,36 @@ def test_all_five_model_stages_and_source_children_pass_independent_full_replay(
     assert denied == [] and actual.result.picks == []
 
 
+@pytest.mark.parametrize("status", ["source_unresolved", "model_unresolved"])
+def test_frozen_coverage_reconstructs_terminal_gap_instead_of_trusting_saved_references(status):
+    from trading_system.llm.intelligence_proof import _project_gaps, _verify_frozen_assessment
+    from trading_system.llm.required_proof import _hash
+
+    cell = {"cell_id": "one", "target_id": "global:macro", "required": True}
+    semantic = {**{key: value for key, value in cell.items() if key != "required"},
+                "status": "insufficient_evidence", "document_ids": [], "attempt_refs": []}
+    terminal = {**cell, "status": status, "diagnostic_kind": "source",
+                "reason": "RECONCILIATION_REQUIRED", "document_ids": [], "attempt_refs": ["original-attempt"]}
+    events = [{"sequence": 1, "kind": "gap", "payload": terminal}]
+    gaps = _project_gaps(events)
+    events.append({"sequence": 2, "kind": "assessment",
+                   "payload": {"claims_sha256": _hash([]), "coverage_sha256": _hash(gaps)}})
+    archive = SimpleNamespace(events=lambda job: events)
+    bundle = {"job_id": "job", "event_head": {"sequence": 2}, "claims": [],
+              "coverage": deepcopy(gaps), "gaps": deepcopy(gaps), "state": "partial",
+              "missing_required": ["one"]}
+    _verify_frozen_assessment(archive, bundle, {"coverage_cells": [cell]},
+                              {"claims": [], "coverage": [semantic]})
+
+    for field in ("coverage", "gaps"):
+        bundle[field][0]["attempt_refs"] = ["unrelated-attempt"]
+        bundle[field][0]["source_diagnostics"][0]["attempt_refs"] = ["unrelated-attempt"]
+    with pytest.raises(EvidenceInvalid) as error:
+        _verify_frozen_assessment(archive, bundle, {"coverage_cells": [cell]},
+                                  {"claims": [], "coverage": [semantic]})
+    assert error.value.stage == "intelligence.freeze"
+
+
 def failed_work_fixture(context, monkeypatch, *, second_unknown=False):
     from trading_system.llm import work_required as work_required_module
     closed_failure_code = work_required_module.semantic_failure_code
@@ -1162,6 +1246,39 @@ def test_explicit_rejected_native_keeps_known_usage_without_success_or_format_re
         assert native_value["response"] is None and "rejected_native" in native_value
     if kind == "length":
         assert native_value["rejected_native"]["finish_reason"] == "length"
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_native_balance_failure_retains_exact_http_accounting(observed, monkeypatch, complete):
+    from trading_system.research_work import _POLICY
+
+    monkeypatch.setitem(_POLICY, "document_workers", 1)
+    admission, policy, acquisition, client = prepare_proof_context(observed)
+    sent = []
+
+    def post(url, **kwargs):
+        sent.append(kwargs["data"])
+        headers = None if complete else {"Content-Length": "712"}
+        reply = Response({"error": {"message": "fixture exhausted balance"}}, status=402, headers=headers)
+        reply.url, reply.history = url, []
+        return reply
+
+    monkeypatch.setattr(requests, "post", post)
+    with pytest.raises(WorkUnitError) as error:
+        with observed.step("clean.llm_semantic", {"TEST_FIXTURE": "native HTTP 402"}):
+            clean_round(client, [raw("first"), raw("second")], acquisition=acquisition)
+    assert error.value.code == "MODEL_BALANCE_INSUFFICIENT"
+    states = [row["state"] for row in observed.research_work_store.status()["units"]
+              if row["spec"]["kind"] == "document.extract"]
+    assert sorted(states) == ["failed", "ready"]
+    result = partial_work_accounting(FixtureReplay(observed, admission, policy))
+    assert len(sent) == 1 and result["unknown_attempts"] == int(not complete)
+    assert result["requires_reconciliation"] is (not complete)
+    assert result["attempts"][0]["provider_response_id"] is None
+    assert result["attempts"][0]["usage_known"] is complete
+    assert result["attempts"][0]["native_observations"][0]["diagnostic"]["http_status"] == 402
+    expected = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0} if complete else None
+    assert result["known_usage"] == expected
 
 
 def test_native_rejection_marker_cannot_be_injected_into_old_policy_or_dropped_from_new(completed):

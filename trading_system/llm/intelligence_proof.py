@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from ..recommendation_scope import frozen_watch_slots
 
+from collections.abc import Mapping
 from dataclasses import asdict, replace
 import ast
 from datetime import date, datetime, timedelta
@@ -191,6 +192,23 @@ def _assessment_for_policy(clock, policy):
     return assessment
 
 
+class _StageInputs(Mapping):
+    """Read a stage input only when the model proof needs its checked value."""
+
+    def __init__(self, run, ends):
+        self.run, self.ends = run, ends
+
+    def __getitem__(self, stage):
+        return read_snapshot(self.run, self.ends[stage]["input_ref"],
+                             run_id=self.run.name, stage=stage, role="input")
+
+    def __iter__(self):
+        return iter(self.ends)
+
+    def __len__(self):
+        return len(self.ends)
+
+
 class _Replay:
     def __init__(self, run, admission, scene_policy_path, *, _partial=False,
                  _event_relative="events.jsonl"):
@@ -237,7 +255,10 @@ class _Replay:
         self.events = events
         self.ends = {row["stage"]: row for row in events if row["kind"] == "end"}
         self.outputs = {stage: self.snapshot(row, "output") for stage, row in self.ends.items()}
-        self.inputs = {stage: self.snapshot(row, "input") for stage, row in self.ends.items()}
+        # Both event verifiers have already checked every input snapshot. Load
+        # values on demand so repeated market frames are not retained during
+        # acquisition and semantic replay. Outputs serve repeated I/O scans.
+        self.inputs = _StageInputs(self.run, self.ends)
         for stage, output in self.outputs.items():
             for call in output["io_calls"]:
                 method = call["method"]
@@ -789,6 +810,46 @@ def _project_gaps(events):
     return [{**row, **({"source_diagnostics": diagnostics[cell],
                         "source_reason": diagnostics[cell][-1]["reason"]} if cell in diagnostics else {})}
             for cell, row in latest.items()]
+
+
+def _verify_frozen_assessment(archive, bundle, plan, assessment):
+    stage = "intelligence.freeze"
+    events = [event for event in archive.events(bundle["job_id"])
+              if event["sequence"] <= bundle["event_head"]["sequence"]]
+    recorded = next((event for event in reversed(events) if event["kind"] == "assessment"), None)
+    if recorded is None:
+        _fail(stage)
+
+    before = _project_gaps(event for event in events if event["sequence"] < recorded["sequence"])
+    terminal = {row["cell_id"]: row for row in before
+                if row["status"] in {"source_unresolved", "model_unresolved"}}
+    semantic = _normalized_assessment(assessment)
+    coverage, expected_gaps = [], {}
+    source_fields = {"source_diagnostics", "source_reason"}
+    for row, cell in zip(semantic["coverage"], plan["coverage_cells"], strict=True):
+        preserved = terminal.get(cell["cell_id"], row)
+        if (row["cell_id"] != cell["cell_id"] or preserved["target_id"] != cell["target_id"]
+                or preserved.get("required", cell["required"]) is not cell["required"]):
+            _fail(stage)
+        coverage.append(preserved)
+        expected_gaps[cell["cell_id"]] = {
+            **{key: value for key, value in preserved.items() if key not in source_fields},
+            "reason": preserved.get("reason", "DETERMINISTIC_ASSESSMENT"),
+            "required": cell["required"],
+        }
+
+    _same(recorded["payload"], {"claims_sha256": _hash(semantic["claims"]),
+                                "coverage_sha256": _hash(coverage)}, stage)
+    _same(bundle["claims"], semantic["claims"], stage)
+    _same(bundle["coverage"], coverage, stage)
+    gaps = _project_gaps(events)
+    _same(bundle["gaps"], gaps, stage)
+    _same({row["cell_id"]: {key: value for key, value in row.items() if key not in source_fields}
+           for row in gaps}, expected_gaps, stage)
+    missing = [row["cell_id"] for row in gaps if row["required"] and row["status"] != "present"]
+    _same(bundle["missing_required"], missing, stage)
+    if bundle["state"] != ("partial" if missing else "completed"):
+        _fail(stage)
 
 
 def _member_material_types(member):
@@ -1410,22 +1471,7 @@ def _verify_clean(replay, registry, archive, bundle, frontier, plan, snapshots, 
     _same(replay.value("clean.cross_validate"), {"documents": cleaned, "scoring_documents": scored, "stats": stats}, "clean.cross_validate")
     _same(replay.inputs["intelligence.freeze"], {"frontier_hash": frontier["manifest_sha256"],
         "documents": cleaned, "stats": stats}, "intelligence.freeze")
-    assessment = _normalized_assessment(semantic.assessment_rows(cleaned, plan))
-    _same(bundle["claims"], assessment["claims"], "intelligence.freeze")
-    from .coverage_proof import compare_coverage_base
-    compare_coverage_base(bundle["coverage"], assessment["coverage"], "intelligence.freeze")
-    gaps = [{**row, "reason": row.get("reason", "DETERMINISTIC_ASSESSMENT"),
-             "required": cell["required"]} for row, cell in zip(assessment["coverage"], plan["coverage_cells"], strict=True)]
-    observed_gaps = [{key: value for key, value in row.items() if key not in {"source_diagnostics", "source_reason"}}
-                     for row in bundle["gaps"]]
-    _same(observed_gaps, gaps, "intelligence.freeze")
-    frozen_events = [event for event in archive.events(bundle["job_id"])
-                     if event["sequence"] <= bundle["event_head"]["sequence"]]
-    _same(bundle["gaps"], _project_gaps(frozen_events), "intelligence.freeze")
-    missing = [row["cell_id"] for row in gaps if row["required"] and row["status"] != "present"]
-    _same(bundle["missing_required"], missing, "intelligence.freeze")
-    if bundle["state"] != ("partial" if missing else "completed"):
-        _fail("intelligence.freeze")
+    _verify_frozen_assessment(archive, bundle, plan, semantic.assessment_rows(cleaned, plan))
     return cleaned, scored, stats
 
 

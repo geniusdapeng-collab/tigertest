@@ -20,10 +20,6 @@ _CODES = {
 
 
 def _code(value, *, output_ceiling=None):
-    if (output_ceiling is not None
-            and type(output_ceiling) is int and output_ceiling > 0
-            and value["usage"]["completion_tokens"] >= output_ceiling):
-        return "MODEL_OUTPUT_EXHAUSTED"
     if value["choice_count"] != 1 or not value["choice_mapping"]:
         return "INVALID_CHOICES"
     if value["finish_reason"] == "length":
@@ -32,6 +28,10 @@ def _code(value, *, output_ceiling=None):
             or not value["message_mapping"] or value["role_state"] != "assistant"
             or value["tool_calls_present"] or value["function_call_present"]):
         return "INCOMPLETE_MODEL_RESPONSE"
+    if (output_ceiling is not None
+            and type(output_ceiling) is int and output_ceiling > 0
+            and value["usage"]["completion_tokens"] >= output_ceiling):
+        return "MODEL_OUTPUT_EXHAUSTED"
     raise ValueError("REJECTED_NATIVE_IS_NOT_A_REJECTION")
 
 
