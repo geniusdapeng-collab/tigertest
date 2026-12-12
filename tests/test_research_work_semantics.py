@@ -209,6 +209,27 @@ def test_structural_segment_plan_covers_every_original_character_without_truncat
     assert caught.value.code == "SEGMENT_LIMIT_EXCEEDED"
 
 
+def test_historical_structural_plan_preserves_bisection_with_nonmonotonic_token_cost():
+    from trading_system.llm.work_required import plan_document_segments
+
+    class Planner:
+        def plan_chat(self, **arguments):
+            source = arguments["public_payload"]["source"]
+            # Mimic the tokenizer changing merges at successive structural
+            # boundaries. Excluding leading whitespace candidates changes
+            # the probes and chooses an earlier end than the saved plan.
+            costs = {6: 58, 8: 60, 10: 61, 12: 60, 13: 66}
+            length = len(source["content"])
+            return {}, costs[length] if source["content"].startswith("\n \n ") else length, 1
+
+    text = "\n \n A\nB\nC\nD\nE"
+    policy = {"segment_input_token_limit": 60, "segment_max_count": 64,
+              "segment_context_characters": 0}
+    manifest, segments = plan_document_segments(Planner(), raw(content=text), ["XLK"], {}, policy)
+    assert [row["end"] for row in manifest["segments"]] == [12, 13]
+    assert "".join(segment.content for segment in segments) == text
+
+
 @pytest.mark.parametrize("text", ["龙🧪" * 53, "A" * 51 + " " * 71 + "B",
                                      "policy " * 29 + "End" + " " * 33])
 def test_oversized_nonstructural_text_preserves_every_utf8_character(text):

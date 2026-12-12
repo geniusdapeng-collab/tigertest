@@ -346,9 +346,14 @@ def _plan_segment_spans(content, limit, fits_segment, *, allow_fallback=False):
                                 "Trailing whitespace cannot fit a segment with original text")
 
         def fits(end):
+            if end <= first.start():
+                raise WorkUnitError("SEGMENT_WINDOW_EXCEEDED",
+                                    "A structural candidate contains only whitespace")
             return fits_segment(cursor, end, number)
 
-        first_boundary = bisect_right(boundaries, first.start())
+        # The original bisection starts at the cursor. Moving its lower bound
+        # can change the chosen segments with nonmonotonic token counts.
+        first_boundary = bisect_right(boundaries, first.start() if allow_fallback else cursor)
         best = _last_fitting_boundary(boundaries[first_boundary:], fits)
         if best is None and allow_fallback:
             # Preserve each original character, preferring a nearby word
