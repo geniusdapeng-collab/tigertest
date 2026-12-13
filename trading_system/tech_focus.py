@@ -18,7 +18,7 @@ import json
 import math
 from typing import Iterable
 
-from . import config
+from . import config, short_swing
 from .chains import CHAINS, chain_of
 from .tech_chain.universe import SUBCHAIN_TO_MAIN, TECH_SUBCHAINS
 from .universe import RETIRED_UNIVERSE
@@ -374,6 +374,7 @@ def _finite(value) -> bool:
 
 def build_theme_dossier(context: dict) -> dict:
     """Project numeric chain facts and evidence states into the two parent themes."""
+    swing = short_swing.enabled(context)
     chain_map = context.get("chain_map") or {}
     signal_map = {
         row["chain_id"]: row for row in (context.get("tech_signals") or [])
@@ -393,7 +394,8 @@ def build_theme_dossier(context: dict) -> dict:
             signal = signal if isinstance(signal, dict) else {}
             subchains.append({
                 "chain_id": chain_id,
-                "name_zh": chain.name if chain is not None else TECH_SUBCHAINS[chain_id]["name"],
+                "name_zh": (TECH_SUBCHAINS[chain_id]["name"] if swing or chain is None else chain.name),
+                **({"parent_chain": parent_chain, "score_scope": "parent_chain"} if swing else {}),
                 "ics": chain.ics if chain is not None and _finite(chain.ics) else None,
                 "stage": chain.stage if chain is not None else "unavailable",
                 "hot": bool(chain.hot) if chain is not None else False,
@@ -452,6 +454,27 @@ _REASON_TRIGGERS = {
 }
 
 
+_SWING_TRIGGERS = {
+    "market_data_unknown": "补齐指数、利率、波动率和市场广度数据后重新核验风险档位",
+    "market_block": "风险分档值恢复到 4 分以上才能解除禁开，至少 5.5 分才可考虑轻仓",
+    "market_watch_only": "风险分档值达到 5.5 分后重新核验轻仓条件",
+    "no_legal_probe_channel": "风险分档值达到 5.5 分，且所属板块仍获主线资格",
+    "sector_outside_standard_channel": "所属板块进入获选主线，板块分至少 7.5，广度至少 60%",
+    "sector_evidence_missing": "补齐有效成分与该股的对应证据，至少 5 只有效且覆盖登记成员的 60%",
+    "severe_chain_risk": "重新核实关联链条的严重预警已经解除",
+    "chain_risk_unknown": "补齐直接关联科技子链的风险评估及原文证据",
+    "dual_tss_below_threshold": "个股原始分和修正分均达到标准档 7.2 分或轻仓档 7.8 分",
+    "focus_filter_mismatch": "重新核对双主题股票池、收盘价、成交额、历史交易日和波动率",
+    "setup_mismatch": "用同一组完整行情重新确认形态、关键位与止损",
+    "setup_expired": "等待新的确认形态，不补做错过的首次开盘",
+    "resistance_unknown": "取得尚未突破且已确认的上方阻力",
+    "insufficient_net_room": "扣除买卖两侧成本后的上行空间至少能覆盖 1R 风险",
+    "event_window_unknown": "核实财报日期及发布时间，须覆盖第 5 个交易日退出",
+    "earnings_in_window": "等待持有窗口内的财报风险解除后重新研究",
+    "cash_exhausted": "扣除待成交计划预留后，可用现金至少能够负担一股及费用",
+}
+
+
 def _candidate_reasons(row: dict | None, *, model_decision: dict | None = None) -> list[str]:
     reasons = list((row or {}).get("reasons") or [])
     if model_decision is not None and model_decision.get("action") != "buy":
@@ -459,11 +482,13 @@ def _candidate_reasons(row: dict | None, *, model_decision: dict | None = None) 
     return list(dict.fromkeys(reasons))
 
 
-def _triggers(reasons: Iterable[str], *, candidate=None) -> list[str]:
+def _triggers(reasons: Iterable[str], *, candidate=None, swing=False) -> list[str]:
     triggers = []
     for reason in reasons:
         if reason == "model_veto":
             triggers.append("模型终审转为买入，且公司证据与行情证据仍保持一致")
+        elif swing and reason in _SWING_TRIGGERS:
+            triggers.append(_SWING_TRIGGERS[reason])
         elif reason in _REASON_TRIGGERS:
             triggers.append(_REASON_TRIGGERS[reason])
         else:
@@ -480,6 +505,7 @@ def build_decision_surface(context: dict, *, final: bool = False) -> dict:
     states whether it is blocked by market, theme, setup, evidence or budget,
     and what observable condition would reopen evaluation.
     """
+    swing = short_swing.enabled(context)
     candidates = list(context.get("watchlist") or [])
     picks = {pick.ticker: pick for pick in (context.get("picks") or [])}
     rejection = context.get("rejections") or {}
@@ -501,6 +527,7 @@ def build_decision_surface(context: dict, *, final: bool = False) -> dict:
         actionable.append({
             "ticker": symbol,
             "state": "ACTIONABLE",
+            **({"themes": themes_for_symbol(symbol)} if swing else {}),
             "tss_final": pick.tss_final,
             "entry_template": pick.entry_template,
             "entry_price": pick.entry_price,
@@ -512,7 +539,9 @@ def build_decision_surface(context: dict, *, final: bool = False) -> dict:
         })
 
     watch = []
-    for candidate in sorted(candidates, key=lambda item: item.tss_final, reverse=True):
+    ranked = (sorted(candidates, key=lambda c: (-min(c.tss, c.tss_final), c.ticker))
+              if swing else sorted(candidates, key=lambda item: item.tss_final, reverse=True))
+    for candidate in ranked:
         if candidate.ticker in picks:
             continue
         model_decision = model_decisions.get(candidate.ticker) if final else None
@@ -530,12 +559,13 @@ def build_decision_surface(context: dict, *, final: bool = False) -> dict:
             "sector_etf": candidate.sector_etf,
             "rank_score": candidate.rank_score,
             "tss_final": candidate.tss_final,
+            **({"tss_raw": candidate.tss} if swing else {}),
             "entry_template": candidate.entry_template or None,
             "price": candidate.price,
             "key_level": candidate.key_level if candidate.key_level > 0 else None,
             "stop_price": candidate.stop_price if candidate.stop_price > 0 else None,
             "reasons": reasons,
-            "reopen_if": _triggers(reasons, candidate=candidate),
+            "reopen_if": _triggers(reasons, candidate=candidate, swing=swing),
             "research_note": (model_decision or {}).get("action_summary"),
         })
         if len(watch) >= FOCUS_POLICY.max_conditional_watch:
@@ -573,6 +603,15 @@ def build_decision_surface(context: dict, *, final: bool = False) -> dict:
         "出现 A/B/C 可执行入场模板、结构止损和正向风险预算",
         "公司证据、反证与宏观证据均完成逐目标覆盖；缺口不能用“没有坏消息”代替",
     ]
+    if swing:
+        next_open = [
+            f"市场风险分档值至少 {short_swing.STANDARD_MRS:.1f} 分，轻仓档至少 {config.LIGHT_PROBE['mrs_lo']:.1f} 分，市场冲击须已解除",
+            "所属 XLK 或 SMH 进入获选主线，板块分至少 7.5，广度至少 60%，不以热链替代",
+            "关联子链风险已核实且没有严重预警，个股原始分和修正分均达到标准档 7.2 分或轻仓档 7.8 分",
+            "出现已确认的 A/B/C 形态，扣除双边成本后上行空间至少 1R，核实财报窗口覆盖第 5 个交易日退出",
+            "公司、反证与宏观材料通过逐项核验，模型终审通过，现金与风险额度充足",
+            "仅在确认后的首次开盘复核，价格须高于关键位且不超过入场上限，单次入场",
+        ]
     return {
         "contract": "tiger.decision-surface.v1",
         "focus_policy_sha256": FOCUS_POLICY.sha256,

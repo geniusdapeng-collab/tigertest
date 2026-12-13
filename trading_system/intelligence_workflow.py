@@ -206,7 +206,7 @@ def _stage_input_packet(run: Path, *, as_of: datetime,
     if archive:
         from .intelligence.archive import Archive
         from .universe import EXTENDED_UNIVERSE
-        from .tech_focus import focus_universe
+        from .tech_focus import FOCUS_POLICY, focus_universe
         from .tech_chain.universe import TECH_SUBCHAINS
         from .markets import get_market
         path = Path(archive)
@@ -216,7 +216,7 @@ def _stage_input_packet(run: Path, *, as_of: datetime,
         # worker. Seal a bounded trusted-roster superset first, then derive the
         # exact frontier subset from these immutable members after that stage.
         reviewed_symbols = focus_universe() if focused else EXTENDED_UNIVERSE
-        reviewed_sectors = (list(config.TECH_FOCUS_SECTOR_ETFS)
+        reviewed_sectors = (list(FOCUS_POLICY.sector_etfs)
                             if focused else get_market("us").sector_symbols)
         scope = {"entity_ids": ["us:" + symbol for symbol in reviewed_symbols],
             "topic_ids": ["global:macro", *TECH_SUBCHAINS, *reviewed_sectors],
@@ -271,14 +271,14 @@ def build_frontier(market_data: dict, universe: list[str], security_ids: dict[st
                    portfolio_state: dict | None = None, scan_filters=None,
                    sector_symbols=None, top_n: int = config.SCAN_TOP_N,
                    research_scope: dict | None = None,
-                   focus_profile: dict | None = None) -> dict:
-    """Reuse exact scanner rank/filter rules without SHS or entry supplements."""
+                   focus_profile: dict | None = None, swing: bool = False) -> dict:
+    """Reserve current shape candidates within the focus and research limits."""
     if (as_of.utcoffset() is None or type(top_n) is not int or not 1 <= top_n <= 1000
             or len(set(universe)) != len(universe)
             or any(symbol not in security_ids for symbol in universe)):
         raise ExecutionContractError("Unbound research frontier")
     ranked, rejected, audit = rank_universe(universe, market_data, scan_filters,
-                                           capture_decisions=True)
+                                           capture_decisions=True, swing=swing)
     held, pending = _held_symbols(portfolio_state)
     selected, reasons = [], {}
     missing = []
@@ -298,7 +298,22 @@ def build_frontier(market_data: dict, universe: list[str], security_ids: dict[st
 
     for symbol in [*(held or []), *pending]:
         include(symbol, "admitted_holding_or_pending")
+    if swing:
+        from .short_swing import SWING_POLICY, detect_setup
+        from .indicators import rs_line
+        shapes = {}
+        for row in ranked:
+            symbol = row["ticker"]
+            frame = market_data["stock_ohlcv"][symbol]
+            shape = detect_setup(frame)
+            if shape:
+                shapes[symbol] = shape.template
+            rs = rs_line(frame["Close"], market_data["spy"]["Close"])
+            returns = rs.pct_change(63).dropna()
+            audit[symbol].update(rs63_count=min(len(returns), 252),
+                                 rs63_change=float(returns.iloc[-1]) if len(returns) else None)
     focused_rows = ranked[:top_n]
+    baseline = [row["ticker"] for row in focused_rows]
     focus_disclosure = None
     if focus_profile is not None:
         from .tech_focus import (FOCUS_POLICY, TECH_FOCUS_CONTRACT,
@@ -312,12 +327,38 @@ def build_frontier(market_data: dict, universe: list[str], security_ids: dict[st
             ranked, limit=effective_limit,
             theme_minimum=int(focus_profile["theme_minimum"]))
             if effective_limit else [])
+        reserved = []
+        if swing:
+            if len(selected) > frontier_size:
+                raise ExecutionContractError("Account reservations exceed the focus frontier")
+            # Compare against the original two-theme allocation. Do not let
+            # existing positions consume a second slot in the new ranking.
+            baseline = [row["ticker"] for row in focused_rows]
+            if research_scope is not None:
+                from .research_followup import validate_scope
+                scope = validate_scope(research_scope)
+                # Follow-up research may investigate a failed hard filter.
+                # It cannot change the actual rank, filters or approvals.
+                reserved = [s for s in scope["symbols"]
+                            if s not in selected and s in market_data["stock_ohlcv"]]
+            eligible = [r for r in ranked if r["ticker"] not in selected and r["ticker"] not in reserved]
+            eligible.sort(key=lambda r: r["ticker"] not in shapes)
+            eligible = [{"ticker": s} for s in reserved] + eligible
+            focused_rows = (select_frontier_rows(
+                eligible, limit=effective_limit, theme_minimum=focus_profile["theme_minimum"])
+                if effective_limit else [])
+            if not set(reserved).issubset(row["ticker"] for row in focused_rows):
+                raise ExecutionContractError("Focus supplement conflicts with account or theme reservations")
         selected_before = set(selected)
         theme_counts: dict[str, int] = {}
         for index, row in enumerate(focused_rows):
             themes = themes_for_symbol(row["ticker"])
+            if swing:
+                index = eligible.index(row)
             reason = ("focus_theme_quota" if index >= effective_limit
                       else "focus_rank") + (":" + ",".join(themes) if themes else ":unmapped")
+            if row["ticker"] in reserved:
+                reason = "authorized_pending_research"
             include(row["ticker"], reason)
             if row["ticker"] not in selected_before:
                 for theme_id in themes:
@@ -330,9 +371,17 @@ def build_frontier(market_data: dict, universe: list[str], security_ids: dict[st
             "rank_slots_after_account_reservations": effective_limit,
             "theme_selected_counts": dict(sorted(theme_counts.items())),
         }
+    elif swing:
+        order = list(dict.fromkeys([*shapes, *baseline]))
+        for symbol in [s for s in order if s not in selected][:top_n]:
+            include(symbol, "market_rank" if symbol in baseline else "setup_priority")
     else:
         for row in focused_rows:
             include(row["ticker"], "market_rank")
+    if swing:
+        for symbol in selected:
+            if symbol in shapes:
+                include(symbol, "confirmed_setup:" + shapes[symbol])
     sector_gaps = []
     for sector in sector_symbols or []:
         if focus_profile is not None and len(selected) >= int(focus_profile["frontier_size"]):
@@ -361,6 +410,11 @@ def build_frontier(market_data: dict, universe: list[str], security_ids: dict[st
              "not_a_trade_approval": True}
     if focus_disclosure is not None:
         value["focus"] = focus_disclosure
+    if swing:
+        value.update(swing_policy=SWING_POLICY, setup_discovery={
+            "templates": shapes, "added": [s for s in shapes if s in selected and s not in baseline],
+            "displaced": [s for s in baseline if s not in selected],
+            "uncovered": [s for s in shapes if s not in selected]})
     frontier = {**value, "manifest_sha256": value_hash(value)}
     if research_scope is not None:
         from .research_followup import apply_scope
@@ -385,7 +439,8 @@ def verify_frontier(value: dict, market_data: dict, universe: list[str], *,
     expected = build_frontier(market_data, universe, value["security_ids"], as_of=as_of,
         market_snapshot_ref=market_snapshot_ref, portfolio_state=portfolio_state,
         scan_filters=scan_filters, sector_symbols=sector_symbols,
-        top_n=top_n, research_scope=research_scope, focus_profile=focus_profile)
+        top_n=top_n, research_scope=research_scope, focus_profile=focus_profile,
+        swing="swing_policy" in value)
     if normalize(value) != normalize(expected):
         raise ExecutionContractError("Research frontier differs from frozen market facts")
 
