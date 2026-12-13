@@ -5,7 +5,7 @@ AMZN/SPY/QQQ），每次运行都分析同样的 10 只。本 Agent 彻底替换
 
   1. 载入股票池（core / extended / 自定义文件）
   2. 硬过滤（流动性与可交易性）：
-       收盘价 ≥ $5；20 日平均成交额 ≥ $20M；历史 ≥ 260 日；ATR14/价 ≤ 12%
+       新版科技双主题收盘价 ≥ $10，20 日平均成交额 ≥ $100M，连续 260 日，ATR14/价 ≤ 12%
   3. 量化初排（真实数据计算，非搜索关键词）：
        RS63 分位 30% + RS20 分位 25% + 均线结构 20% + 波动收缩 15% + 接近新高 10%
   4. 输出 Top N 与主线补扫；严格研究另补评所有已出现入场形态的标的
@@ -20,7 +20,7 @@ import math
 import numpy as np
 import pandas as pd
 
-from .. import config
+from .. import config, short_swing
 from ..chains import chain_of
 from ..data_models import StockCandidate
 from ..indicators import atr, last, percentile_rank, rs_line, sma
@@ -28,7 +28,7 @@ from .base import BaseAgent
 from .tss_agent import TSSAgent
 
 
-def rank_universe(universe: list[str], market_data: dict, scan_filters=None, *, capture_decisions=False):
+def rank_universe(universe: list[str], market_data: dict, scan_filters=None, *, capture_decisions=False, swing=False):
     """Pure market-only filtering/ranking shared by research frontier and final scan.
 
     No sectors, SHS, TSS entry setup or semantic evidence is read here.
@@ -41,6 +41,7 @@ def rank_universe(universe: list[str], market_data: dict, scan_filters=None, *, 
     filt = scan_filters or {}
     min_price = filt.get("min_price", config.SCAN_MIN_PRICE)
     min_adv = filt.get("min_adv", config.SCAN_MIN_ADV_USD)
+
     # Historical profiles retain their original 60%-of-260 observation floor.
     # The focused profile explicitly supplies 260 in its frozen scan filter.
     min_history = filt.get("min_history", int(config.SCAN_MIN_HISTORY_DAYS * 0.6))
@@ -57,6 +58,12 @@ def rank_universe(universe: list[str], market_data: dict, scan_filters=None, *, 
             if audit is not None:
                 audit[ticker] = {"hard_filter": "no_data" if df is None else "short_history"}
             continue
+        if swing and not short_swing.valid_history(df, session=spy_close.index[-1].date()):
+            rejected["history"] += 1
+            if audit is not None:
+                audit[ticker] = {"hard_filter": ("short_history" if len(df) < config.SCAN_MIN_HISTORY_DAYS
+                                                  else "incomplete_history")}
+            continue
         close = df["Close"]
         price = last(close)
         if price < min_price:
@@ -72,7 +79,7 @@ def rank_universe(universe: list[str], market_data: dict, scan_filters=None, *, 
             continue
         a14 = last(atr(df, 14))
         atr_pct = a14 / price if price > 0 else 9.9
-        if atr_pct > max_atr_pct:
+        if atr_pct > max_atr_pct or (swing and not 0 < atr_pct <= config.SCAN_MAX_ATR_PCT):
             rejected["atr"] += 1
             if audit is not None:
                 audit[ticker] = {"hard_filter": "atr"}
@@ -127,9 +134,10 @@ class UniverseScannerAgent(BaseAgent):
 
     def execute(self, context: dict) -> list[StockCandidate]:
         stock_data = context["market_data"]["stock_ohlcv"]
+        swing = short_swing.enabled(context)
         passed, rejected, audit = rank_universe(
             self.universe, context["market_data"], context.get("scan_filters"),
-            capture_decisions=bool(context.get("capture_scan_decisions")))
+            capture_decisions=bool(context.get("capture_scan_decisions")), swing=swing)
         top = passed[: self.top_n]
 
         # ---- 主线定向补扫（理论方向聚焦）：主线/准主线板块内的强结构票
@@ -143,7 +151,7 @@ class UniverseScannerAgent(BaseAgent):
             hot_etfs = [s.etf for s in sectors
                         if s.in_main_pool
                         or (s.shs >= config.SHS_SUB_POOL
-                            and not math.isnan(s.breadth)
+                            and s.breadth is not None and math.isfinite(s.breadth)
                             and s.breadth >= config.BREADTH_HEALTHY)]
             ml = mainline_tickers(hot_etfs) if hot_etfs else set()
             chosen = {r["ticker"] for r in top}
@@ -169,7 +177,7 @@ class UniverseScannerAgent(BaseAgent):
                 if ticker in chosen:
                     continue
                 checked += 1
-                template = TSSAgent.entry_template_for(stock_data[ticker])
+                template = TSSAgent.entry_template_for(stock_data[ticker], swing=swing)
                 if template is None:
                     unavailable += 1
                     if audit is not None:
@@ -205,6 +213,9 @@ class UniverseScannerAgent(BaseAgent):
             "chain_mapped": f"{sum(1 for c in candidates if c.chain_id)}/{len(candidates)}",
             "top10": [(c.ticker, c.rank_score) for c in candidates[:10]],
         }
+        if swing:
+            context["scan_stats"].update(swing_policy=short_swing.SWING_POLICY,
+                                         minimum_history=config.SCAN_MIN_HISTORY_DAYS)
         if self.include_entry_setups:
             context["scan_stats"]["entry_setup_supplement"] = {
                 "checked": checked, "added": len(candidates) - baseline_selected,

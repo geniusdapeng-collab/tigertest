@@ -4,6 +4,16 @@ TigerTest 是聚焦**半导体周期和 AI 基础设施**的独立美股科技�
 
 [English](README_EN.md) · [研究范围](#研究范围) · [研究流程](#研究流程) · [示例界面](#示例界面) · [Agent 操作指南](docs/TIGER-OPERATOR.md)
 
+## 美股短线交易白皮书
+
+[《TigerBot 美股短线交易白皮书》 · 2026.12.12 版，32 页](reports/AI短线美股交易白皮书_20261212.pdf) · [可编辑正文](reports/AI短线美股交易白皮书_20261212.md) · [7 月历史版](reports/AI短线美股交易白皮书_20260730.pdf)
+
+TigerTest 的 `us-tech-intelligence-paper-v4` 在新增的美股普通做多纸面计划中采用 `us-short-swing-v1`。第 7、11 页列出的是通用方法。TigerTest 仍只研究半导体周期和 AI 基础设施两大主题、六条子链。股票池 79 只，每轮深研最多 16 只。最低股价 10 美元，近 20 日日均成交额至少 1 亿美元，有效历史至少 260 个交易日，ATR14 占收盘价不超过 12%。v3、v2 的历史任务按原规则回放。
+
+第 13–15 页讲三种买点，第 17–19 页演示怎样扣除双边成本、复算价格和股数上限。第 25 页用同一份计划对照三个开盘价。新计划只在下一合格交易时段有效，首次模拟成交记作 D1，D3 复核，常规计划于 D5 退出。延长至最迟 D15 仅供独立研究。
+
+适用版本以每次报告和批准记录为准。选股方向、纸面净胜率和实际成交分开核算。示例不代表真实收益，发布规则本身不能证明胜率提高。
+
 ## 研究范围
 
 | 主题 | 关注的问题 |
@@ -135,7 +145,7 @@ pnpm setup && pnpm preview:all
 | 文档 | 说明 |
 |---|---|
 | [docs/CAISHEN_README.md](docs/CAISHEN_README.md) | 交易内核完整文档 |
-| [reports/AI短线美股交易白皮书_20260730.pdf](reports/AI短线美股交易白皮书_20260730.pdf) | 交易理念白皮书（最高纪律） |
+| [《TigerBot 美股短线交易白皮书》](reports/AI短线美股交易白皮书_20261212.pdf) · [Markdown](reports/AI短线美股交易白皮书_20261212.md) | 2026.12.12 版，选股、纸面执行与验证规范 |
 | [docs/GOVERNANCE.md](docs/GOVERNANCE.md) | WorkLoom 治理外壳接入设计 |
 | [docs/PROJECT_INTRO.md](docs/PROJECT_INTRO.md) / [docs/PROJECT_INTRO_EN.md](docs/PROJECT_INTRO_EN.md) | 项目介绍（中文详细版 / English） |
 | [README_EN.md](README_EN.md) | English README |
