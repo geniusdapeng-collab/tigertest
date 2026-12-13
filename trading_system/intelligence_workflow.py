@@ -327,15 +327,28 @@ def build_frontier(market_data: dict, universe: list[str], security_ids: dict[st
             ranked, limit=effective_limit,
             theme_minimum=int(focus_profile["theme_minimum"]))
             if effective_limit else [])
+        reserved = []
         if swing:
+            if len(selected) > frontier_size:
+                raise ExecutionContractError("Account reservations exceed the focus frontier")
             # Compare against the original two-theme allocation. Do not let
             # existing positions consume a second slot in the new ranking.
             baseline = [row["ticker"] for row in focused_rows]
-            eligible = [r for r in ranked if r["ticker"] not in selected]
+            if research_scope is not None:
+                from .research_followup import validate_scope
+                scope = validate_scope(research_scope)
+                # Follow-up research may investigate a failed hard filter.
+                # It cannot change the actual rank, filters or approvals.
+                reserved = [s for s in scope["symbols"]
+                            if s not in selected and s in market_data["stock_ohlcv"]]
+            eligible = [r for r in ranked if r["ticker"] not in selected and r["ticker"] not in reserved]
             eligible.sort(key=lambda r: r["ticker"] not in shapes)
+            eligible = [{"ticker": s} for s in reserved] + eligible
             focused_rows = (select_frontier_rows(
                 eligible, limit=effective_limit, theme_minimum=focus_profile["theme_minimum"])
                 if effective_limit else [])
+            if not set(reserved).issubset(row["ticker"] for row in focused_rows):
+                raise ExecutionContractError("Focus supplement conflicts with account or theme reservations")
         selected_before = set(selected)
         theme_counts: dict[str, int] = {}
         for index, row in enumerate(focused_rows):
@@ -344,6 +357,8 @@ def build_frontier(market_data: dict, universe: list[str], security_ids: dict[st
                 index = eligible.index(row)
             reason = ("focus_theme_quota" if index >= effective_limit
                       else "focus_rank") + (":" + ",".join(themes) if themes else ":unmapped")
+            if row["ticker"] in reserved:
+                reason = "authorized_pending_research"
             include(row["ticker"], reason)
             if row["ticker"] not in selected_before:
                 for theme_id in themes:
